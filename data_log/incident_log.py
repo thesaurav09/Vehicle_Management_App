@@ -10,7 +10,7 @@ import datetime
 from typing import Any
 
 import flet as ft
-from log_list import LogView
+from .log_list import LogView
 
 import asyncio
 from uuid import uuid4

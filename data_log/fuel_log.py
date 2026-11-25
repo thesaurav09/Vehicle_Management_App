@@ -7,14 +7,14 @@ Fuel_Log Google Sheet.
 
 import datetime
 import flet as ft
-from log_list import LogView
+from .log_list import LogView
 
 from utilities.theme import BRAND_ORANGE, DIVIDER_GREY, SURFACE_GREY, TEXT_PRIMARY
 import asyncio
 from uuid import uuid4
 
 from backend.api_client import BackendError
-from log_calculations import compute_mileage, compute_total_cost
+from data_log.log_calculations import compute_mileage, compute_total_cost
 
 
 # ===========================================================================

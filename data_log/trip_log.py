@@ -6,7 +6,7 @@ from utilities.theme import BRAND_ORANGE
 import asyncio
 from uuid import uuid4
 from backend.api_client import BackendError
-from log_calculations import compute_distance
+from data_log.log_calculations import compute_distance
 
 def get_today_date() -> datetime.date:
     return datetime.date.today()

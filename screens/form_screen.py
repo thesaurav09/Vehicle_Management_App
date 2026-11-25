@@ -5,11 +5,11 @@ import datetime
 
 import flet as ft
 
-from theme import BRAND_ORANGE, TEXT_SECONDARY
+from utilities.theme import BRAND_ORANGE, TEXT_SECONDARY
 import asyncio
 from uuid import uuid4
 
-from api_client import BackendError
+from backend.api_client import BackendError
 
 
 SERVICE_TYPE_OPTIONS = ["Cleaning", "Fluid Check", "Air Check"]

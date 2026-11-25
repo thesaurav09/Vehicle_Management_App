@@ -1,8 +1,8 @@
 """Home screen showing the signed-in user's trip entries grouped by vehicle."""
 
 import flet as ft
-from log_list import LogView
-from theme import BRAND_ORANGE, DIVIDER_GREY, SURFACE_GREY, TEXT_PRIMARY
+from data_log.log_list import LogView
+from utilities.theme import BRAND_ORANGE, DIVIDER_GREY, SURFACE_GREY, TEXT_PRIMARY
 
 
 

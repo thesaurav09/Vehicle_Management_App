@@ -7,7 +7,7 @@ and the signed-in user's email pinned at the bottom.
 """
 
 import flet as ft
-from theme import TEXT_PRIMARY, DIVIDER_GREY, BRAND_ORANGE
+from utilities.theme import TEXT_PRIMARY, DIVIDER_GREY, BRAND_ORANGE
 
 
 def build_drawer(signed_in_email: str, on_self_service_tap):
