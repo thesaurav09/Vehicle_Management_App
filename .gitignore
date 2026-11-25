@@ -14,7 +14,6 @@ env/
 # Environmentvariables/secrets
 .env
 .env.*
-!.env.example
 *.pem
 *.p12
 *.p8
