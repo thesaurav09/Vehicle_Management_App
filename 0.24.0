@@ -1,0 +1,54 @@
+Collecting flet
+  Obtaining dependency information for flet from https://files.pythonhosted.org/packages/60/44/bfb1cbfd2b4ef3e12e2ae4f0bc76ff0eb56175fb6c90c35d1d8b40bf507e/flet-1.0.4-py3-none-any.whl.metadata
+  Downloading flet-1.0.4-py3-none-any.whl.metadata (7.5 kB)
+Collecting oauthlib>=3.2.2 (from flet)
+  Obtaining dependency information for oauthlib>=3.2.2 from https://files.pythonhosted.org/packages/d9/f4/78229a1066068ca14fc60fb26cf7381cabe4382261392b90e5f9552722d4/oauthlib-4.0.0-py3-none-any.whl.metadata
+  Downloading oauthlib-4.0.0-py3-none-any.whl.metadata (8.6 kB)
+Collecting httpx>=0.28.1 (from flet)
+  Obtaining dependency information for httpx>=0.28.1 from https://files.pythonhosted.org/packages/2a/39/e50c7c3a983047577ee07d2a9e53faf5a69493943ec3f6a384bdc792deb2/httpx-0.28.1-py3-none-any.whl.metadata
+  Downloading httpx-0.28.1-py3-none-any.whl.metadata (7.1 kB)
+Collecting repath>=0.9.0 (from flet)
+  Obtaining dependency information for repath>=0.9.0 from https://files.pythonhosted.org/packages/87/ed/92e9b8a3ffc562f21df14ef2538f54e911df29730e1f0d79130a4edc86e7/repath-0.9.0-py3-none-any.whl.metadata
+  Downloading repath-0.9.0-py3-none-any.whl.metadata (899 bytes)
+Collecting msgpack>=1.1.0 (from flet)
+  Obtaining dependency information for msgpack>=1.1.0 from https://files.pythonhosted.org/packages/6f/4c/331b45f9b86fbda6b9e103244d189068e51f726d8c40021ed66e1f2c415e/msgpack-1.2.3-cp312-cp312-win_amd64.whl.metadata
+  Downloading msgpack-1.2.3-cp312-cp312-win_amd64.whl.metadata (8.5 kB)
+Collecting anyio (from httpx>=0.28.1->flet)
+  Obtaining dependency information for anyio from https://files.pythonhosted.org/packages/12/b8/4bd346e22b28902df4d651910f5242c28d84e4a5c2435ca5c3f797ed7e2e/anyio-4.15.1-py3-none-any.whl.metadata
+  Downloading anyio-4.15.1-py3-none-any.whl.metadata (4.7 kB)
+Collecting certifi (from httpx>=0.28.1->flet)
+  Obtaining dependency information for certifi from https://files.pythonhosted.org/packages/08/ba/95dd616042484f7c83a06974388b37b837732740ee70bc5dc715b5fcd55a/certifi-2026.10.18-py3-none-any.whl.metadata
+  Downloading certifi-2026.10.18-py3-none-any.whl.metadata (2.5 kB)
+Collecting httpcore==1.* (from httpx>=0.28.1->flet)
+  Obtaining dependency information for httpcore==1.* from https://files.pythonhosted.org/packages/7e/f5/f66802a942d491edb555dd61e3a9961140fd64c90bce1eafd741609d334d/httpcore-1.0.9-py3-none-any.whl.metadata
+  Downloading httpcore-1.0.9-py3-none-any.whl.metadata (21 kB)
+Collecting idna (from httpx>=0.28.1->flet)
+  Obtaining dependency information for idna from https://files.pythonhosted.org/packages/58/a2/bb081bab032533a855d44de1d56f8e8426114ff1ba5d1f07a438a0a654f8/idna-3.20-py3-none-any.whl.metadata
+  Using cached idna-3.20-py3-none-any.whl.metadata (7.2 kB)
+Collecting h11>=0.16 (from httpcore==1.*->httpx>=0.28.1->flet)
+  Obtaining dependency information for h11>=0.16 from https://files.pythonhosted.org/packages/04/4b/29cac41a4d98d144bf5f6d33995617b185d14b22401f75ca86f384e87ff1/h11-0.16.0-py3-none-any.whl.metadata
+  Downloading h11-0.16.0-py3-none-any.whl.metadata (8.3 kB)
+Requirement already satisfied: six>=1.9.0 in d:\work\kbpl\transport_log\.venv\lib\site-packages (from repath>=0.9.0->flet) (1.17.0)
+Collecting typing_extensions>=4.16.0 (from anyio->httpx>=0.28.1->flet)
+  Obtaining dependency information for typing_extensions>=4.16.0 from https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl.metadata
+  Using cached typing_extensions-4.16.0-py3-none-any.whl.metadata (3.3 kB)
+Downloading flet-1.0.4-py3-none-any.whl (635 kB)
+   ---------------------------------------- 635.8/635.8 kB 4.4 MB/s eta 0:00:00
+Downloading httpx-0.28.1-py3-none-any.whl (73 kB)
+   ---------------------------------------- 73.5/73.5 kB ? eta 0:00:00
+Downloading httpcore-1.0.9-py3-none-any.whl (78 kB)
+   ---------------------------------------- 78.8/78.8 kB 2.1 MB/s eta 0:00:00
+Downloading msgpack-1.2.3-cp312-cp312-win_amd64.whl (76 kB)
+   ---------------------------------------- 76.7/76.7 kB ? eta 0:00:00
+Downloading oauthlib-4.0.0-py3-none-any.whl (159 kB)
+   ---------------------------------------- 159.7/159.7 kB ? eta 0:00:00
+Downloading repath-0.9.0-py3-none-any.whl (4.7 kB)
+Downloading anyio-4.15.1-py3-none-any.whl (132 kB)
+   ---------------------------------------- 132.1/132.1 kB 7.6 MB/s eta 0:00:00
+Using cached idna-3.20-py3-none-any.whl (69 kB)
+Downloading certifi-2026.10.18-py3-none-any.whl (134 kB)
+   ---------------------------------------- 134.1/134.1 kB ? eta 0:00:00
+Downloading h11-0.16.0-py3-none-any.whl (37 kB)
+Using cached typing_extensions-4.16.0-py3-none-any.whl (45 kB)
+Installing collected packages: typing_extensions, repath, oauthlib, msgpack, idna, h11, certifi, httpcore, anyio, httpx, flet
+Successfully installed anyio-4.15.1 certifi-2026.10.18 flet-1.0.4 h11-0.16.0 httpcore-1.0.9 httpx-0.28.1 idna-3.20 msgpack-1.2.3 oauthlib-4.0.0 repath-0.9.0 typing_extensions-4.16.0
