@@ -14,11 +14,11 @@ env/
 # Environmentvariables/secrets
 .env
 .env.*
-*.pem
-*.p12
-*.p8
-credentials.json
-service-account*.json
+!.env.example
+.venv/
+__pycache__/
+*.pyc
+google-key.json
 
 # Flet and generated builds
 build/
