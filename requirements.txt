@@ -1,7 +1,8 @@
-# Core UI framework used for this entire app
-flet>=0.24.0
-
-# Will be used once the real Python Cloud Function backend exists,
-# to make actual HTTPS requests from api_client.py (currently unused
-# since api_client.py returns mock data for now)
-requests>=2.31.0
+flet[web]==1.1.3
+fastapi>=0.115,<1
+uvicorn[standard]>=0.34,<1
+httpx>=0.28,<1
+google-auth>=2.38,<3
+requests>=2.32,<3
+python-dotenv>=1.1,<2
+tzdata>=2025.1
