@@ -30,7 +30,14 @@ class FleetClient:
             )
             body = result.json()
         except (httpx.HTTPError, ValueError) as exc:
-            raise BackendError("FastAPI could not be reached. Try again.") from exc
+            print(f"FastAPI request {method} {path} failed: {type(exc).__name__}", flush=True)
+        try:
+            health = HTTP.get(f"{self.url}/health", timeout=3)
+            print(f"FastAPI health check after failure: HTTP {health.status_code}", flush=True)
+        except httpx.HTTPError as health_exc:
+            print(f"FastAPI health check failed: {type(health_exc).__name__}", flush=True)
+        raise BackendError("FastAPI could not be reached. Try again.") from exc
+        
         if not isinstance(body, dict):
             raise BackendError("FastAPI returned an unexpected response.")
         if result.is_error:
