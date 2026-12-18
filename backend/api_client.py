@@ -16,7 +16,7 @@ class BackendError(RuntimeError):
 class FleetClient:
     def __init__(self, verified_email: str):
         self.email = verified_email
-        self.url = os.getenv("FLEET_API_URL", "http://127.0.0.1:8000").rstrip("/")
+        self.url = os.getenv("FLEET_API_URL", "https://vehicle-management-app-x7x3.onrender.com").rstrip("/")
         self.secret = os.getenv("FLEET_API_SECRET", "")
         self.driver_name = ""
         self.vehicles = ()
