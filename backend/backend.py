@@ -1,4 +1,5 @@
 """FastAPI gateway to the existing fleet spreadsheets."""
+
 import base64
 import binascii
 import hashlib
@@ -28,11 +29,16 @@ from fastapi.responses import HTMLResponse
 from google.auth.transport.requests import AuthorizedSession, Request as GoogleAuthRequest
 from google.oauth2 import id_token as google_id_token
 from pydantic import BaseModel, ConfigDict
-from data_log.log_calculations import (
-    compute_distance,
-    compute_mileage,
-    compute_total_cost
-)
+
+import sys
+from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+for _p in (_HERE, _HERE.parent):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from data_log.log_calculations import compute_distance, compute_mileage, compute_total_cost
 from data_log.sheet_values import normalise_row
 
 LOG_FIELDS = {
