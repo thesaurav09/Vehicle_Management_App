@@ -1,27 +1,22 @@
 """Production-oriented entry point for the Vehicle Management Log app.
 
 Authentication flow:
-1. Google OAuth authenticates the user.
-2. The Google profile must contain a verified email.
-3. FleetClient.validate_driver_access() checks that email against Driver_Master.
-4. Only an authorized driver can enter the existing app screens.
+1. The Flet app asks the Render backend to start Google sign-in.
+2. Google redirects to the backend callback; OAuth credentials stay on Render.
+3. The backend verifies Google's ID token and checks Driver_Master.
+4. The app receives a short-lived backend session token by polling the login flow.
 
-Configure these environment variables before running:
-    GOOGLE_CLIENT_ID
-    GOOGLE_CLIENT_SECRET
-    GOOGLE_REDIRECT_URL (defaults to http://localhost:8550/oauth_callback for local development)
-
-The redirect URL must exactly match an Authorized redirect URI in Google Cloud Console.
+The mobile app must not contain GOOGLE_CLIENT_SECRET or FLEET_API_SECRET.
 """
 from __future__ import annotations
 
-import asyncio
 import os
+import asyncio
 import traceback
+from pathlib import Path
 from typing import Any
 
 import flet as ft
-from flet.auth.providers import GoogleOAuthProvider
 
 from backend.api_client import BackendError, FleetClient
 from utilities.theme import get_app_theme, BACKGROUND, BRAND_ORANGE
@@ -34,66 +29,13 @@ from data_log.fuel_log import build_fuel_log_form, build_fuel_log_screen
 from data_log.maintenance_log import build_maintenance_log_form, build_maintenance_log_screen
 from data_log.incident_log import build_incident_log_form, build_incident_log_screen
 
-
-# Load credentials from a .env file located next to main.py (works no matter
-# which folder you start the app from). Real environment variables still win.
-try:
-    from pathlib import Path
-    from dotenv import load_dotenv
-
-    _ENV_PATH = Path(__file__).resolve().parent / ".env"
-    load_dotenv(dotenv_path=_ENV_PATH, override=False, encoding="utf-8-sig")
-    print(f"[ENV] .env path: {_ENV_PATH} (exists={_ENV_PATH.exists()})")
-except ImportError:
-    print("[ENV] python-dotenv not installed. Run: pip install python-dotenv")
-
-
-def _clean_env(name: str, default: str = "") -> str:
-    """Read an env var and strip whitespace and accidental quotes."""
-    return os.getenv(name, default).strip().strip('"').strip("'").strip()
-
-
-LOCAL_REDIRECT_URL = "http://localhost:8550/oauth_callback"
-
-GOOGLE_CLIENT_ID = _clean_env("GOOGLE_CLIENT_ID")
-
-GOOGLE_CLIENT_SECRET = _clean_env("GOOGLE_CLIENT_SECRET")
-
-GOOGLE_REDIRECT_URL = _clean_env("GOOGLE_REDIRECT_URL", LOCAL_REDIRECT_URL)
-
-print(
-    f"[ENV] CLIENT_ID loaded={bool(GOOGLE_CLIENT_ID)}, "
-    f"CLIENT_SECRET loaded={bool(GOOGLE_CLIENT_SECRET)}, "
-    f"REDIRECT={GOOGLE_REDIRECT_URL}"
-)
-
-
-def _profile_value(user: Any, key: str) -> Any:
-    """Read a Google profile field from mapping-like or attribute-based users."""
-    if user is None:
-        return None
-    if isinstance(user, dict):
-        return user.get(key)
-    try:
-        value = user[key]
-        if value is not None:
-            return value
-    except (KeyError, TypeError, AttributeError, IndexError):
-        pass
-    return getattr(user, key, None)
-
-
-def _is_true(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    return str(value or "").strip().casefold() in {"true", "1", "yes"}
-
-
 def main(page: ft.Page):
     page.title = "Transport Log"
     page.theme = get_app_theme()
     page.bgcolor = BACKGROUND
     page.padding = 0
+
+    url_launcher = ft.UrlLauncher()
 
     app_state: dict[str, Any] = {
         "email": "",
@@ -102,24 +44,6 @@ def main(page: ft.Page):
         "active_tab": 0,
     }
 
-    google_provider = None
-    oauth_config_error = ""
-    if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
-        oauth_config_error = (
-            "Google Sign-In is not configured. Set GOOGLE_CLIENT_ID and "
-            "GOOGLE_CLIENT_SECRET in the environment, then restart the app."
-        )
-    else:
-        try:
-            google_provider = GoogleOAuthProvider(
-                client_id=GOOGLE_CLIENT_ID,
-                client_secret=GOOGLE_CLIENT_SECRET,
-                redirect_url=GOOGLE_REDIRECT_URL,
-            )
-        except Exception as exc:
-            oauth_config_error = f"Could not configure Google Sign-In: {exc}"
-            print(f"[OAUTH CONFIG ERROR] {exc!r}")
-
     def signed_in_email() -> str:
         return str(app_state.get("email") or "").strip().casefold()
 
@@ -127,7 +51,7 @@ def main(page: ft.Page):
         if message is not None:
             app_state["login_message"] = message
         page.views.clear()
-        notice = str(app_state.get("login_message") or oauth_config_error or "")
+        notice = str(app_state.get("login_message") or "")
         controls: list[ft.Control] = [
             ft.Image(src="kamakhya_logo.png", width=150, height=150, fit=ft.BoxFit.CONTAIN),
             ft.Row(
@@ -153,7 +77,7 @@ def main(page: ft.Page):
                 "Sign in with Google",
                 icon=ft.Icons.LOGIN,
                 on_click=login_click,
-                disabled=(google_provider is None),
+                disabled=False,
             )
         )
         page.views.append(
@@ -248,48 +172,85 @@ def main(page: ft.Page):
         )
         page.update()
 
-    async def login_click(e):
-        if google_provider is None:
-            show_login(oauth_config_error or "Google Sign-In is not configured.")
-            return
-        try:
-            await page.login(
-                google_provider,
-                scope=["openid", "email", "profile"],
-                fetch_user=True,
+    def show_auth_wait():
+        page.views.clear()
+        page.views.append(
+            ft.View(
+                route="/google-sign-in",
+                controls=[
+                    ft.Container(
+                        content=ft.Column(
+                            controls=[
+                                ft.ProgressRing(color=BRAND_ORANGE),
+                                ft.Text("Waiting for Google sign-in...", size=19, weight=ft.FontWeight.W_500),
+                                ft.Text(
+                                    "Complete Google sign-in in the browser that opened. "
+                                    "Then return to this app; it will continue automatically.",
+                                    size=13,
+                                    color="#666666",
+                                    text_align=ft.TextAlign.CENTER,
+                                ),
+                            ],
+                            alignment=ft.MainAxisAlignment.CENTER,
+                            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                            spacing=18,
+                        ),
+                        padding=32,
+                        expand=True,
+                        alignment=ft.Alignment.CENTER,
+                    )
+                ],
+                padding=0,
             )
+        )
+        page.update()
+
+    async def login_click(e):
+        client = FleetClient()
+        app_state["client"] = client
+        try:
+            # The backend starts a server-side Google OAuth flow. The Web
+            # OAuth client secret remains on Render and is never packaged.
+            start = await asyncio.to_thread(client.start_google_login)
+            login_id = str(start.get("login_id") or "")
+            authorization_url = str(start.get("authorization_url") or "")
+            if not login_id or not authorization_url.startswith("https://"):
+                raise BackendError("The backend did not return a valid sign-in URL.")
+
+            show_auth_wait()
+
+            await url_launcher.launch_url(authorization_url)
+
+            # Poll the backend using a random one-time login ID. The actual
+            # Google authorization code and OAuth secret never enter the APK.
+            for _ in range(150):  # up to five minutes
+                await asyncio.sleep(2)
+                result = await asyncio.to_thread(client.poll_google_login, login_id)
+                status = result.get("status")
+
+                if status == "authenticated":
+                    app_state["email"] = client.email
+                    app_state["driver_name"] = client.driver_name
+                    app_state["login_message"] = ""
+                    await check_access_and_continue(client.email)
+                    return
+
+                if status in {"denied", "expired"}:
+                    raise BackendError(
+                        str(result.get("detail") or "Google sign-in was not completed.")
+                    )
+
+            raise BackendError("Sign-in timed out. Please return to the app and try again.")
+
+        except BackendError as exc:
+            app_state["client"] = None
+            client.clear_session()
+            show_login(str(exc))
         except Exception as exc:
-            print(f"[GOOGLE LOGIN ERROR] {exc!r}")
-            show_login(f"Could not start Google Sign-In: {exc}")
-
-    async def handle_google_login(e: ft.LoginEvent):
-        """Accept only a Google profile containing an explicitly verified email."""
-        if getattr(e, "error", None):
-            description = getattr(e, "error_description", None)
-            message = f"Google Sign-In failed: {e.error}"
-            if description:
-                message += f" ({description})"
-            print(f"[GOOGLE LOGIN ERROR] {message}")
-            show_login(message)
-            return
-
-        auth = getattr(page, "auth", None)
-        user = getattr(auth, "user", None)
-        email = str(_profile_value(user, "email") or "").strip().casefold()
-        email_verified = _profile_value(user, "email_verified")
-        if not email:
-            app_state["login_message"] = "Google did not return an email address. Sign in again and grant email access."
-            sign_out_click(None)
-            return
-        if not _is_true(email_verified):
-            app_state["login_message"] = "Google did not confirm that this email is verified. Use a verified Google account."
-            sign_out_click(None)
-            return
-
-        app_state["email"] = email
-        app_state["login_message"] = ""
-        app_state["client"] = FleetClient(email)
-        await check_access_and_continue(email)
+            print(f"[GOOGLE LOGIN ERROR] {type(exc).__name__}: {exc}", flush=True)
+            app_state["client"] = None
+            client.clear_session()
+            show_login("Could not complete Google Sign-In. Check your internet connection and try again.")
 
     async def check_access_and_continue(email: str | None = None):
         email_to_check = (email or signed_in_email()).strip().casefold()
@@ -328,26 +289,17 @@ def main(page: ft.Page):
         await check_access_and_continue(signed_in_email())
 
     def sign_out_click(e):
+        client = app_state.get("client")
+        if client is not None:
+            client.clear_session()
         app_state["email"] = ""
-        app_state.pop("client", None)
+        app_state["client"] = None
         app_state["driver_name"] = ""
-        # The login message is retained for unverified/missing-email failures.
-        try:
-            if getattr(page, "auth", None) is not None:
-                page.logout()
-            else:
-                show_login(app_state.get("login_message") or "")
-        except Exception as exc:
-            print(f"[LOGOUT WARNING] {exc!r}")
-            show_login(app_state.get("login_message") or "")
-
-    def handle_google_logout(e):
-        app_state["email"] = ""
-        app_state.pop("client", None)
-        app_state["driver_name"] = ""
-        show_login(app_state.get("login_message") or "")
+        app_state["login_message"] = ""
+        show_login()
 
     def show_splash():
+
         page.views.clear()
         page.views.append(
             ft.View(
@@ -518,17 +470,14 @@ def main(page: ft.Page):
         show_incident_home()
         page.show_dialog(ft.SnackBar(ft.Text("Incident entry saved successfully.")))
 
-    # Register OAuth lifecycle handlers before showing the login view.
-    page.on_login = handle_google_login
-    page.on_logout = handle_google_logout
-
     # Always start at login: no hard-coded email or bypass of Driver_Master.
     show_login()
 
 
 if __name__ == "__main__":
     run_port = int(os.getenv("PORT", "8550"))
-    # OAuth via page.login() requires the browser-hosted Flet runtime.
+    # Build/runtime selects the native target for the APK. Google sign-in
+    # is completed by the Render backend in the system browser.
     app_dir = Path(__file__).resolve().parent
     assets_dir = (app_dir / "assets").resolve()
-    ft.run(main, port=run_port, assets_dir=str(assets_dir), view=ft.AppView.WEB_BROWSER)
+    ft.run(main, port=run_port, assets_dir=str(assets_dir))

@@ -1,14 +1,15 @@
 """FastAPI gateway to the existing fleet spreadsheets."""
-
 import base64
 import binascii
 import hashlib
 import hmac
 import json
 import logging
+import jwt
 import math
 import os
 import re
+import secrets
 import time
 from bisect import bisect_left
 from collections import defaultdict
@@ -16,19 +17,19 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from threading import RLock
 from typing import Annotated, Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from uuid import UUID, uuid4
 
 import google.auth
 import requests
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from google.auth.transport.requests import AuthorizedSession
+from fastapi.responses import HTMLResponse
+from google.auth.transport.requests import AuthorizedSession, Request as GoogleAuthRequest
+from google.oauth2 import id_token as google_id_token
 from pydantic import BaseModel, ConfigDict
-
-from utilities.identity import signature
 from data_log.log_calculations import compute_distance, compute_mileage, compute_total_cost
-from data_log.sheet_values import normalise_row
+from data_log.log_calculations import normalise_row
 
 LOG_FIELDS = {
     "trip_log": "driver start_location end_location start_km end_km distance_km trip_status purpose remarks starting_time reaching_time",
@@ -436,17 +437,88 @@ class Submission(BaseModel):
     entry: dict[str, Scalar]
 
 
+class LoginPollRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    login_id: str
+
+
+def _issue_app_token(secret: str, email: str, driver_name: str, google_sub: str,
+                     ttl_seconds: int = 28800) -> str:
+    """Create an app-specific, short-lived signed bearer token."""
+    now = int(time.time())
+    payload = {
+        "iss": "vehicle-management-api",
+        "aud": "vehicle-management-mobile",
+        "sub": google_sub,
+        "email": email,
+        "driver_name": driver_name,
+        "iat": now,
+        "exp": now + ttl_seconds,
+    }
+    return jwt.encode(payload, secret, algorithm="HS256")
+
+
+def _verify_app_token(secret: str, token: str) -> dict:
+    """Verify signature, issuer, audience, issue time and expiry."""
+    try:
+        claims = jwt.decode(
+            token,
+            secret,
+            algorithms=["HS256"],
+            audience="vehicle-management-mobile",
+            issuer="vehicle-management-api",
+            options={"require": ["exp", "iat", "sub", "email"]},
+            leeway=30,
+        )
+        return claims
+    except jwt.InvalidTokenError as exc:
+        raise HTTPException(
+            401,
+            "Your session is invalid or has expired. Please sign in again.",
+        ) from exc
+
+
+def _success_page() -> str:
+    return """<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Sign-in complete</title></head><body style="font-family:Arial,sans-serif;padding:32px;text-align:center">
+    <h2>Google sign-in completed</h2><p>Your account has been checked.</p>
+    <p>Return to the Kamakhya Vehicle Management app. It will finish signing you in automatically.</p>
+    </body></html>"""
+
+
+def _failure_page() -> str:
+    return """<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Sign-in could not be completed</title></head><body style="font-family:Arial,sans-serif;padding:32px;text-align:center">
+    <h2>Sign-in could not be completed</h2><p>Return to the Vehicle Management app and try again.</p>
+    </body></html>"""
+
+
 def make_app(store=None, secret=None):
+    # Temporary OAuth handoff state is process-local. Keep one Render instance
+    # for this implementation; use Redis before enabling multiple instances.
+    pending_logins: dict[str, dict] = {}
+    state_to_login: dict[str, str] = {}
+    login_lock = RLock()
+    login_start_times: dict[str, list[float]] = defaultdict(list)
+
     @asynccontextmanager
     async def lifespan(app):
         load_dotenv()
-        app.state.secret = secret or os.environ["FLEET_API_SECRET"]
-        if len(app.state.secret) < 32:
-            raise RuntimeError("FLEET_API_SECRET must be at least 32 characters.")
+
+        jwt_secret = (secret or os.getenv("FLEET_JWT_SECRET", "")).strip()
+        if len(jwt_secret) < 32:
+            raise RuntimeError("FLEET_JWT_SECRET must be at least 32 characters.")
+        app.state.jwt_secret = jwt_secret
+
+        app.state.google_client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+        app.state.google_client_secret = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+        app.state.google_redirect_url = os.getenv("GOOGLE_REDIRECT_URL", "").strip()
+
         if store is not None:
             app.state.store = store
             yield
             return
+
         config = json.loads(os.getenv("FLEET_SHEETS_JSON", "{}"))
         default_sheet = os.getenv("FLEET_SPREADSHEET_ID", "")
         mapping = {}
@@ -456,9 +528,11 @@ def make_app(store=None, secret=None):
             if not spreadsheet:
                 raise RuntimeError(f"Set a spreadsheet ID for {kind}.")
             mapping[kind] = (spreadsheet, override.get("tab", tab))
+
         folder = os.getenv("FLEET_DRIVE_FOLDER_ID", "")
         if folder and not re.fullmatch(r"[A-Za-z0-9_-]+", folder):
             raise RuntimeError("Invalid FLEET_DRIVE_FOLDER_ID.")
+
         scopes = ["https://www.googleapis.com/auth/spreadsheets"]
         if folder:
             scopes.append("https://www.googleapis.com/auth/drive")
@@ -474,24 +548,242 @@ def make_app(store=None, secret=None):
     async def google_error(_request, exc):
         from fastapi.responses import JSONResponse
         logging.getLogger(__name__).warning("Google API failure (%s)", type(exc).__name__)
-        return JSONResponse(status_code=502, content={"detail": "Google Sheets or Drive is unavailable. Retry from the same form."})
+        return JSONResponse(
+            status_code=502,
+            content={"detail": "Google Sheets or Drive is unavailable. Retry from the same form."},
+        )
 
-    def driver(request: Request, x_driver_email: Annotated[str, Header()],
-               x_signed_at: Annotated[str, Header()], x_signature: Annotated[str, Header()]):
+    def _cleanup_login_flows(now: float) -> None:
+        expired = [
+            login_id for login_id, item in pending_logins.items()
+            if now - item["created_at"] > 600
+        ]
+        for login_id in expired:
+            item = pending_logins.pop(login_id, None)
+            if item:
+                state_to_login.pop(item["state"], None)
+
+    @app.post("/auth/google/start")
+    def google_login_start(request: Request):
+        """Create a short-lived login handoff and return the Google authorization URL."""
+        client_id = request.app.state.google_client_id
+        redirect_uri = request.app.state.google_redirect_url
+        if not client_id or not request.app.state.google_client_secret or not redirect_uri:
+            raise HTTPException(
+                503,
+                "Google server-side OAuth is not configured. Check GOOGLE_CLIENT_ID, "
+                "GOOGLE_CLIENT_SECRET and GOOGLE_REDIRECT_URL on Render.",
+            )
+
+        # Basic per-IP start throttle; the app's authenticated API rate limits
+        # should be enforced separately after login.
+        ip = request.client.host if request.client else "unknown"
+        now = time.time()
+        with login_lock:
+            recent = [stamp for stamp in login_start_times[ip] if now - stamp < 60]
+            if len(recent) >= 20:
+                raise HTTPException(429, "Too many sign-in attempts. Try again in one minute.")
+            recent.append(now)
+            login_start_times[ip] = recent
+            _cleanup_login_flows(now)
+
+            login_id = secrets.token_urlsafe(32)
+            state = secrets.token_urlsafe(32)
+            pending_logins[login_id] = {
+                "state": state,
+                "status": "pending",
+                "created_at": now,
+                "access_token": None,
+                "email": None,
+                "driver_name": None,
+                "detail": None,
+            }
+            state_to_login[state] = login_id
+
+        query = urlencode({
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": "openid email profile",
+            "state": state,
+            "prompt": "select_account",
+        })
+        return {
+            "login_id": login_id,
+            "authorization_url": "https://accounts.google.com/o/oauth2/v2/auth?" + query,
+            "expires_in": 600,
+        }
+
+    @app.get("/auth/google/callback", response_class=HTMLResponse)
+    def google_login_callback(
+        request: Request,
+        state: str = Query(default=""),
+        code: str = Query(default=""),
+        error: str | None = Query(default=None),
+    ):
+        """Google redirects here; the Web OAuth client secret never leaves Render."""
+        now = time.time()
+        with login_lock:
+            login_id = state_to_login.pop(state, None)
+            login_state = pending_logins.get(login_id) if login_id else None
+
+        if not login_state or now - login_state["created_at"] > 600:
+            return HTMLResponse(_failure_page(), status_code=400)
+
+        if error or not code:
+            with login_lock:
+                login_state["status"] = "denied"
+                login_state["detail"] = "Google sign-in was cancelled or denied."
+            return HTMLResponse(_failure_page(), status_code=400)
+
+        if not hmac.compare_digest(state, login_state["state"]):
+            with login_lock:
+                login_state["status"] = "denied"
+                login_state["detail"] = "Invalid sign-in state. Please retry."
+            return HTMLResponse(_failure_page(), status_code=400)
+
         try:
-            age = abs(int(time.time()) - int(x_signed_at))
-        except ValueError:
-            age = 999
-        email = x_driver_email.strip().casefold()
-        expected = signature(request.app.state.secret, email, x_signed_at)
-        if age > 60 or not hmac.compare_digest(expected, x_signature):
-            raise HTTPException(401, "Invalid application credentials.")
+            token_response = requests.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "code": code,
+                    "client_id": request.app.state.google_client_id,
+                    "client_secret": request.app.state.google_client_secret,
+                    "redirect_uri": request.app.state.google_redirect_url,
+                    "grant_type": "authorization_code",
+                },
+                timeout=(5, 20),
+            )
+            token_response.raise_for_status()
+            token_data = token_response.json()
+            google_id_token_value = token_data.get("id_token")
+            if not google_id_token_value:
+                raise ValueError("Google did not return an ID token.")
+
+            claims = google_id_token.verify_oauth2_token(
+                google_id_token_value,
+                GoogleAuthRequest(),
+                request.app.state.google_client_id,
+            )
+
+            email = str(claims.get("email") or "").strip().casefold()
+            email_verified = claims.get("email_verified") is True or str(
+                claims.get("email_verified", "")
+            ).strip().casefold() == "true"
+            google_sub = str(claims.get("sub") or "").strip()
+
+            if not email or not google_sub or not email_verified:
+                raise PermissionError("Google did not provide a verified email identity.")
+
+            # Always derive the identity from Google's verified token.
+            sheets = request.app.state.store
+            driver_row = sheets.snapshot("driver_master", force=True).by_id.get(email)
+            if not driver_row:
+                raise PermissionError("This Google account is not registered in Driver_Master.")
+
+            driver_name = str(
+                driver_row.get("driver_name")
+                or driver_row.get("driver")
+                or driver_row.get("name")
+                or ""
+            ).strip()
+            if not driver_name or status_of(driver_row.get("status")) not in {"true", "1"}:
+                raise PermissionError(
+                    "Driver_Master must contain a name and Status=TRUE for this account."
+                )
+
+            ttl = int(os.getenv("FLEET_SESSION_TTL_SECONDS", "28800"))
+            ttl = min(max(ttl, 900), 86400)
+            app_token = _issue_app_token(
+                request.app.state.jwt_secret,
+                email=email,
+                driver_name=driver_name,
+                google_sub=google_sub,
+                ttl_seconds=ttl,
+            )
+
+            with login_lock:
+                login_state.update({
+                    "status": "authenticated",
+                    "access_token": app_token,
+                    "email": email,
+                    "driver_name": driver_name,
+                    "detail": None,
+                })
+
+            return HTMLResponse(_success_page())
+
+        except PermissionError as exc:
+            with login_lock:
+                login_state["status"] = "denied"
+                login_state["detail"] = str(exc)
+            return HTMLResponse(_failure_page(), status_code=403)
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "Google OAuth callback failed (%s)", type(exc).__name__
+            )
+            with login_lock:
+                login_state["status"] = "denied"
+                login_state["detail"] = "Google sign-in could not be completed. Please try again."
+            return HTMLResponse(_failure_page(), status_code=400)
+
+    @app.post("/auth/google/poll")
+    def google_login_poll(payload: LoginPollRequest):
+        """The mobile app polls using its high-entropy, short-lived login ID."""
+        now = time.time()
+        with login_lock:
+            _cleanup_login_flows(now)
+            item = pending_logins.get(payload.login_id)
+
+            if not item:
+                return {"status": "expired"}
+
+            age = now - item["created_at"]
+            if age > 600:
+                pending_logins.pop(payload.login_id, None)
+                state_to_login.pop(item["state"], None)
+                return {"status": "expired"}
+
+            if item["status"] == "pending":
+                return {"status": "pending"}
+
+            if item["status"] == "denied":
+                return {"status": "denied", "detail": item["detail"]}
+
+            return {
+                "status": "authenticated",
+                "access_token": item["access_token"],
+                "email": item["email"],
+                "driver_name": item["driver_name"],
+            }
+
+    def driver(
+        request: Request,
+        authorization: Annotated[str | None, Header()] = None,
+    ):
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(401, "Please sign in with Google.")
+        token = authorization[7:].strip()
+        if not token:
+            raise HTTPException(401, "Please sign in with Google.")
+
+        claims = _verify_app_token(request.app.state.jwt_secret, token)
+        email = str(claims["email"]).strip().casefold()
         sheets = request.app.state.store
+
+        # Re-check Driver_Master so deactivated drivers lose access after the
+        # short cache window; identity comes from the verified backend token.
         row = sheets.snapshot("driver_master").by_id.get(email)
         if row:
-            name = str(row.get("driver_name") or row.get("driver") or row.get("name") or "").strip()
+            name = str(
+                row.get("driver_name")
+                or row.get("driver")
+                or row.get("name")
+                or ""
+            ).strip()
             if name and status_of(row.get("status")) in {"true", "1"}:
                 return sheets, email, name
+
         raise HTTPException(403, "Driver_Master must contain an active entry for this Google account.")
 
     @app.get("/health")
@@ -502,11 +794,20 @@ def make_app(store=None, secret=None):
     def session(identity=Depends(driver)):
         sheets, email, name = identity
         vehicles = sheets.snapshot("vehicle_master").vehicles
-        return {"allowed": True, "email": email, "driver_name": name, "vehicles": list(vehicles.values())}
+        return {
+            "allowed": True,
+            "email": email,
+            "driver_name": name,
+            "vehicles": list(vehicles.values()),
+        }
 
     @app.get("/logs/{kind}")
-    def entries(kind: str, before: Annotated[int | None, Query(gt=0)] = None,
-                refresh: bool = False, identity=Depends(driver)):
+    def entries(
+        kind: str,
+        before: Annotated[int | None, Query(gt=0)] = None,
+        refresh: bool = False,
+        identity=Depends(driver),
+    ):
         if kind not in LOG_FIELDS:
             raise HTTPException(404, "Unknown log.")
         sheets, email, _ = identity
@@ -516,12 +817,19 @@ def make_app(store=None, secret=None):
             ids = snapshot.owner_ids.get(email, ())
             end = len(rows) if before is None else bisect_left(ids, before)
             start = max(0, end - PAGE_SIZE)
-            page = [{k: v for k, v in row.items() if k != "request_id"} for row in reversed(rows[start:end])]
+            page = [
+                {k: v for k, v in row.items() if k != "request_id"}
+                for row in reversed(rows[start:end])
+            ]
             return {"rows": page, "next_before": ids[start] if start else None}
 
     @app.get("/odometer/{kind}")
-    def odometer(kind: str, vehicle: Annotated[str, Query(min_length=1, max_length=128)],
-                 exclude: int | None = None, identity=Depends(driver)):
+    def odometer(
+        kind: str,
+        vehicle: Annotated[str, Query(min_length=1, max_length=128)],
+        exclude: int | None = None,
+        identity=Depends(driver),
+    ):
         if kind not in {"trip_log", "fuel_log", "all"}:
             raise HTTPException(404, "Unknown odometer lookup.")
         sheets, _, _ = identity

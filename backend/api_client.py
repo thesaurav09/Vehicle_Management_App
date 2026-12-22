@@ -1,81 +1,157 @@
-"""HTTP transport for the server-hosted Flet application."""
+"""HTTP client for the Vehicle Management FastAPI backend.
+
+The mobile application holds only a short-lived application access token.
+It never contains the Apps Script secret, JWT signing secret, or Google
+OAuth client secret.
+"""
+
+from __future__ import annotations
 
 import os
+from typing import Any
 
 import httpx
 
-from utilities.identity import headers_for
 
-HTTP = httpx.Client(timeout=httpx.Timeout(40, connect=5), trust_env=False)
+DEFAULT_API_URL = "https://vehicle-management-app-x7x3.onrender.com"
+HTTP = httpx.Client(timeout=httpx.Timeout(40, connect=5))
 
 
 class BackendError(RuntimeError):
-    pass
+    """A safe, user-displayable backend error."""
 
 
 class FleetClient:
-    def __init__(self, verified_email: str):
-        self.email = verified_email
-        self.url = os.getenv("FLEET_API_URL", "https://vehicle-management-app-x7x3.onrender.com").rstrip("/")
-        self.secret = os.getenv("FLEET_API_SECRET", "HquE4h150nLOs1hWNYbyO7JsZVTJ4WDoW9XfyAhZFANFKXlkD3lk_tDjox_x0AGb")
+    def __init__(self) -> None:
+        self.url = os.getenv("FLEET_API_URL", DEFAULT_API_URL).strip().rstrip("/")
+        if not self.url.startswith("https://"):
+            raise BackendError("The backend URL must use HTTPS.")
+        self.access_token: str | None = None
+        self.email = ""
+        self.driver_name = ""
+        self.vehicles: tuple[str, ...] = ()
+
+    def clear_session(self) -> None:
+        self.access_token = None
+        self.email = ""
         self.driver_name = ""
         self.vehicles = ()
 
-    def call(self, method, path, **kwargs):
-        if len(self.secret) < 32:
-            raise BackendError("Configure FLEET_API_SECRET on the Flet host.")
+    def _request(self, method: str, path: str, *, authenticated: bool = True, **kwargs: Any) -> dict:
+        headers = dict(kwargs.pop("headers", {}) or {})
+        if authenticated:
+            if not self.access_token:
+                raise BackendError("Please sign in again.")
+            headers["Authorization"] = f"Bearer {self.access_token}"
+
         try:
-            result = HTTP.request(
-                method, self.url + path, headers=headers_for(self.secret, self.email), **kwargs
+            response = HTTP.request(
+                method,
+                f"{self.url}{path}",
+                headers=headers,
+                **kwargs,
             )
-            body = result.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            print(f"FastAPI request {method} {path} failed: {type(exc).__name__}", flush=True)
-            try:
-                health = HTTP.get(f"{self.url}/health", timeout=3)
-                print(f"FastAPI health check after failure: HTTP {health.status_code}", flush=True)
-            except httpx.HTTPError as health_exc:
-                print(f"FastAPI health check failed: {type(health_exc).__name__}", flush=True)
-            raise BackendError("FastAPI could not be reached. Try again.") from exc
-        
+        except httpx.HTTPError as exc:
+            raise BackendError(
+                "The backend could not be reached. Check your internet connection and try again."
+            ) from exc
+
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise BackendError(
+                f"The backend returned an unexpected response (HTTP {response.status_code})."
+            ) from exc
+
         if not isinstance(body, dict):
-            raise BackendError("FastAPI returned an unexpected response.")
-        if result.is_error:
-            detail = body.get("detail")
-            raise BackendError(detail if isinstance(detail, str) else "The API rejected the data.")
+            raise BackendError("The backend returned an unexpected response.")
+
+        if response.status_code == 401 and authenticated:
+            self.clear_session()
+
+        if response.is_error:
+            detail = body.get("detail") or body.get("message")
+            if isinstance(detail, str):
+                raise BackendError(detail)
+            raise BackendError(f"Backend request failed (HTTP {response.status_code}).")
+
         return body
 
-    def validate_driver_access(self):
-        result = self.call("GET", "/session")
-        self.driver_name = result["driver_name"]
-        self.vehicles = tuple(result["vehicles"])
+    def start_google_login(self) -> dict:
+        """Ask FastAPI to start a server-side Google OAuth flow."""
+        return self._request(
+            "POST",
+            "/auth/google/start",
+            authenticated=False,
+        )
+
+    def poll_google_login(self, login_id: str) -> dict:
+        """Poll the one-time login flow; save the app session when approved."""
+        result = self._request(
+            "POST",
+            "/auth/google/poll",
+            authenticated=False,
+            json={"login_id": login_id},
+        )
+
+        status = result.get("status")
+        if status == "authenticated":
+            token = result.get("access_token")
+            email = result.get("email")
+            if not isinstance(token, str) or not token:
+                raise BackendError("The backend did not return an application session.")
+            if not isinstance(email, str) or not email:
+                raise BackendError("The backend did not return a verified email.")
+            self.access_token = token
+            self.email = email.strip().casefold()
+            self.driver_name = str(result.get("driver_name") or "")
+            self.vehicles = tuple(result.get("vehicles") or [])
+
+        elif status == "denied":
+            raise BackendError(str(result.get("detail") or "This Google account is not authorized."))
+
+        elif status == "expired":
+            raise BackendError("The sign-in request expired. Please try again.")
+
         return result
 
-    def get_vehicle_list(self):
+    def validate_driver_access(self) -> dict:
+        result = self._request("GET", "/session")
+        self.email = str(result.get("email") or self.email).strip().casefold()
+        self.driver_name = str(result.get("driver_name") or "")
+        self.vehicles = tuple(result.get("vehicles") or [])
+        return result
+
+    def get_vehicle_list(self) -> tuple[str, ...]:
         return self.vehicles
 
-    def get_driver_name(self, _email):
+    def get_driver_name(self, _email: str) -> str:
         return self.driver_name
 
-    def entries(self, kind, before=None, refresh=False):
-        params = {"refresh": refresh}
+    def entries(self, kind: str, before: int | None = None, refresh: bool = False) -> dict:
+        params: dict[str, Any] = {"refresh": refresh}
         if before is not None:
             params["before"] = before
-        return self.call("GET", f"/logs/{kind}", params=params)
+        return self._request("GET", f"/logs/{kind}", params=params)
 
-    def odometer(self, kind, vehicle, exclude=None):
+    def odometer(self, kind: str, vehicle: str, exclude: int | None = None):
         if not vehicle:
             return ""
-        params = {"vehicle": vehicle}
+        params: dict[str, Any] = {"vehicle": vehicle}
         if exclude is not None:
             params["exclude"] = exclude
-        return self.call("GET", f"/odometer/{kind}", params=params)["value"]
+        return self._request("GET", f"/odometer/{kind}", params=params)["value"]
 
-    def submit(self, kind, entry, request_id, action="insert"):
+    def submit(self, kind: str, entry: dict, request_id: str, action: str = "insert") -> dict:
         try:
-            return self.call(
-                "POST", f"/logs/{kind}",
-                json={"action": action, "entry": entry, "request_id": str(request_id)},
+            return self._request(
+                "POST",
+                f"/logs/{kind}",
+                json={
+                    "action": action,
+                    "entry": entry,
+                    "request_id": str(request_id),
+                },
             )
         except BackendError as exc:
             return {"success": False, "error": str(exc)}
