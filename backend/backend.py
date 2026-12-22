@@ -28,8 +28,12 @@ from fastapi.responses import HTMLResponse
 from google.auth.transport.requests import AuthorizedSession, Request as GoogleAuthRequest
 from google.oauth2 import id_token as google_id_token
 from pydantic import BaseModel, ConfigDict
-from data_log.log_calculations import compute_distance, compute_mileage, compute_total_cost
-from data_log.log_calculations import normalise_row
+from data_log.log_calculations import (
+    compute_distance,
+    compute_mileage,
+    compute_total_cost
+)
+from data_log.sheet_values import normalise_row
 
 LOG_FIELDS = {
     "trip_log": "driver start_location end_location start_km end_km distance_km trip_status purpose remarks starting_time reaching_time",
