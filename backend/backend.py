@@ -28,6 +28,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from google.auth.transport.requests import AuthorizedSession, Request as GoogleAuthRequest
 from google.oauth2 import id_token as google_id_token
+from google.oauth2 import service_account
 from pydantic import BaseModel, ConfigDict
 
 import sys
@@ -71,6 +72,17 @@ SHEETS = "https://sheets.googleapis.com/v4/spreadsheets"
 DRIVE = "https://www.googleapis.com/drive/v3/files"
 MAX_IMAGE = 4 * 1024 * 1024
 PAGE_SIZE = 50
+
+
+def _clean_env(*names: str) -> str:
+    """Read the first non-empty env var, stripping whitespace and accidental quotes."""
+    for name in names:
+        value = os.getenv(name, "").strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+            value = value[1:-1].strip()
+        if value:
+            return value
+    return ""
 
 
 def canonical(label):
@@ -124,7 +136,6 @@ class SheetsStore:
         self.ttl = ttl
         self.cache = {}
         self.locks = {kind: RLock() for kind in TABS}
-        # requests.Session shares mutable authentication state.
         self.transport_lock = RLock()
 
     def sheet(self, kind):
@@ -154,7 +165,6 @@ class SheetsStore:
             header_row = values[0]
             headers = [overrides.get(str(value), canonical(str(value))) for value in header_row]
             if kind in LOG_FIELDS:
-                # Preserve data underneath an unlabeled column when adding headers.
                 used_width = max(map(len, values))
                 headers.extend([""] * (used_width - len(headers)))
             if kind == "service_log" and "driver_name" not in headers:
@@ -273,7 +283,6 @@ class SheetsStore:
             raise HTTPException(422, "Invalid image data.") from exc
         if not image or len(image) > MAX_IMAGE:
             raise HTTPException(422, "Images must be under 4 MB.")
-        # Look up the private app property when retrying an upload.
         folder = self.folder
         query = f"'{folder}' in parents and trashed = false and appProperties has {{ key='fleet_request' and value='{request_id}' }}"
         found = self.google("GET", DRIVE, params={
@@ -308,7 +317,6 @@ class SheetsStore:
             if previous is not None:
                 return previous
             entry = dict(payload.entry)
-            # Older forms sent these unused fields as blanks.
             removed = {"maintenance_log": ("next_service_km",), "incident_log": ("description", "remarks")}
             for field in removed.get(kind, ()):
                 if entry.get(field) in (None, ""):
@@ -392,7 +400,6 @@ class SheetsStore:
                     entry[field] = driver
             if photo:
                 target = "remarks_image_url" if "remarks_image_url" in snapshot.headers else "remarks"
-                # Scope the Drive lookup to the same verified driver.
                 photo_key = hashlib.sha256(f"{email}:{key}".encode()).hexdigest()
                 entry[target] = self.photo_url(photo_key, photo, mime)
             try:
@@ -430,7 +437,6 @@ class SheetsStore:
                         "valueInputOption": "RAW", "data": updates,
                     })
             except requests.RequestException:
-                # Reload and reconcile the stored request ID on retry.
                 self.cache.pop(kind, None)
                 raise
             self.cache.pop(kind, None)
@@ -504,8 +510,7 @@ def _failure_page() -> str:
 
 
 def make_app(store=None, secret=None):
-    # Temporary OAuth handoff state is process-local. Keep one Render instance
-    # for this implementation; use Redis before enabling multiple instances.
+    # Temporary OAuth handoff state is process-local. Keep --workers 1 on Render.
     pending_logins: dict[str, dict] = {}
     state_to_login: dict[str, str] = {}
     login_lock = RLock()
@@ -515,22 +520,22 @@ def make_app(store=None, secret=None):
     async def lifespan(app):
         load_dotenv()
 
-        jwt_secret = (secret or os.getenv("FLEET_JWT_SECRET", "")).strip()
+        jwt_secret = (secret or _clean_env("FLEET_JWT_SECRET")).strip()
         if len(jwt_secret) < 32:
             raise RuntimeError("FLEET_JWT_SECRET must be at least 32 characters.")
         app.state.jwt_secret = jwt_secret
 
-        app.state.google_client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
-        app.state.google_client_secret = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
-        app.state.google_redirect_url = os.getenv("GOOGLE_REDIRECT_URL", "").strip()
+        app.state.google_client_id = _clean_env("GOOGLE_CLIENT_ID")
+        app.state.google_client_secret = _clean_env("GOOGLE_CLIENT_SECRET")
+        app.state.google_redirect_url = _clean_env("GOOGLE_REDIRECT_URL", "GOOGLE_REDIRECT_URI")
 
         if store is not None:
             app.state.store = store
             yield
             return
 
-        config = json.loads(os.getenv("FLEET_SHEETS_JSON", "{}"))
-        default_sheet = os.getenv("FLEET_SPREADSHEET_ID", "")
+        config = json.loads(_clean_env("FLEET_SHEETS_JSON") or "{}")
+        default_sheet = _clean_env("FLEET_SPREADSHEET_ID")
         mapping = {}
         for kind, tab in TABS.items():
             override = config.get(kind, {})
@@ -539,14 +544,27 @@ def make_app(store=None, secret=None):
                 raise RuntimeError(f"Set a spreadsheet ID for {kind}.")
             mapping[kind] = (spreadsheet, override.get("tab", tab))
 
-        folder = os.getenv("FLEET_DRIVE_FOLDER_ID", "")
+        folder = _clean_env("FLEET_DRIVE_FOLDER_ID")
         if folder and not re.fullmatch(r"[A-Za-z0-9_-]+", folder):
             raise RuntimeError("Invalid FLEET_DRIVE_FOLDER_ID.")
 
         scopes = ["https://www.googleapis.com/auth/spreadsheets"]
         if folder:
             scopes.append("https://www.googleapis.com/auth/drive")
-        credentials, _ = google.auth.default(scopes=scopes)
+
+        sa_json = _clean_env("GOOGLE_SERVICE_ACCOUNT_JSON")
+        if not sa_json:
+            cred_env = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+            if cred_env.startswith("{"):
+                sa_json = cred_env
+
+        if sa_json:
+            credentials = service_account.Credentials.from_service_account_info(
+                json.loads(sa_json), scopes=scopes
+            )
+        else:
+            credentials, _ = google.auth.default(scopes=scopes)
+
         with AuthorizedSession(credentials) as session:
             overrides = {kind: config.get(kind, {}).get("headers", {}) for kind in TABS}
             app.state.store = SheetsStore(session, mapping, folder, header_overrides=overrides)
@@ -578,15 +596,19 @@ def make_app(store=None, secret=None):
         """Create a short-lived login handoff and return the Google authorization URL."""
         client_id = request.app.state.google_client_id
         redirect_uri = request.app.state.google_redirect_url
-        if not client_id or not request.app.state.google_client_secret or not redirect_uri:
+        missing = []
+        if not client_id:
+            missing.append("GOOGLE_CLIENT_ID")
+        if not request.app.state.google_client_secret:
+            missing.append("GOOGLE_CLIENT_SECRET")
+        if not redirect_uri:
+            missing.append("GOOGLE_REDIRECT_URL")
+        if missing:
             raise HTTPException(
                 503,
-                "Google server-side OAuth is not configured. Check GOOGLE_CLIENT_ID, "
-                "GOOGLE_CLIENT_SECRET and GOOGLE_REDIRECT_URL on Render.",
+                f"Google server-side OAuth is not configured. Missing on Render: {', '.join(missing)}.",
             )
 
-        # Basic per-IP start throttle; the app's authenticated API rate limits
-        # should be enforced separately after login.
         ip = request.client.host if request.client else "unknown"
         now = time.time()
         with login_lock:
@@ -685,7 +707,6 @@ def make_app(store=None, secret=None):
             if not email or not google_sub or not email_verified:
                 raise PermissionError("Google did not provide a verified email identity.")
 
-            # Always derive the identity from Google's verified token.
             sheets = request.app.state.store
             driver_row = sheets.snapshot("driver_master", force=True).by_id.get(email)
             if not driver_row:
@@ -702,7 +723,7 @@ def make_app(store=None, secret=None):
                     "Driver_Master must contain a name and Status=TRUE for this account."
                 )
 
-            ttl = int(os.getenv("FLEET_SESSION_TTL_SECONDS", "28800"))
+            ttl = int(_clean_env("FLEET_SESSION_TTL_SECONDS") or "28800")
             ttl = min(max(ttl, 900), 86400)
             app_token = _issue_app_token(
                 request.app.state.jwt_secret,
@@ -758,8 +779,10 @@ def make_app(store=None, secret=None):
                 return {"status": "pending"}
 
             if item["status"] == "denied":
+                pending_logins.pop(payload.login_id, None)
                 return {"status": "denied", "detail": item["detail"]}
 
+            pending_logins.pop(payload.login_id, None)
             return {
                 "status": "authenticated",
                 "access_token": item["access_token"],
@@ -781,8 +804,6 @@ def make_app(store=None, secret=None):
         email = str(claims["email"]).strip().casefold()
         sheets = request.app.state.store
 
-        # Re-check Driver_Master so deactivated drivers lose access after the
-        # short cache window; identity comes from the verified backend token.
         row = sheets.snapshot("driver_master").by_id.get(email)
         if row:
             name = str(

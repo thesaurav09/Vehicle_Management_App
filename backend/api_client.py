@@ -14,11 +14,15 @@ import httpx
 
 
 DEFAULT_API_URL = "https://vehicle-management-app-x7x3.onrender.com"
-HTTP = httpx.Client(timeout=httpx.Timeout(40, connect=5))
+HTTP = httpx.Client(timeout=httpx.Timeout(90.0, connect=15.0))
 
 
 class BackendError(RuntimeError):
     """A safe, user-displayable backend error."""
+
+
+class BackendConnectionError(BackendError):
+    """Transient network or timeout error while contacting the backend."""
 
 
 class FleetClient:
@@ -52,7 +56,7 @@ class FleetClient:
                 **kwargs,
             )
         except httpx.HTTPError as exc:
-            raise BackendError(
+            raise BackendConnectionError(
                 "The backend could not be reached. Check your internet connection and try again."
             ) from exc
 

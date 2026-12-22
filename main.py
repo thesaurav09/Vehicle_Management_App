@@ -18,7 +18,7 @@ from typing import Any
 
 import flet as ft
 
-from backend.api_client import BackendError, FleetClient
+from backend.api_client import BackendConnectionError, BackendError, FleetClient
 from utilities.theme import get_app_theme, BACKGROUND, BRAND_ORANGE
 from screens.splash_screen import build_splash_screen
 from screens.home_screen import build_home_screen
@@ -28,6 +28,7 @@ from data_log.trip_log import build_trip_log_form
 from data_log.fuel_log import build_fuel_log_form, build_fuel_log_screen
 from data_log.maintenance_log import build_maintenance_log_form, build_maintenance_log_screen
 from data_log.incident_log import build_incident_log_form, build_incident_log_screen
+
 
 def main(page: ft.Page):
     page.title = "Transport Log"
@@ -209,8 +210,6 @@ def main(page: ft.Page):
         client = FleetClient()
         app_state["client"] = client
         try:
-            # The backend starts a server-side Google OAuth flow. The Web
-            # OAuth client secret remains on Render and is never packaged.
             start = await asyncio.to_thread(client.start_google_login)
             login_id = str(start.get("login_id") or "")
             authorization_url = str(start.get("authorization_url") or "")
@@ -219,13 +218,23 @@ def main(page: ft.Page):
 
             show_auth_wait()
 
-            await url_launcher.launch_url(authorization_url)
+            launch_kwargs: dict[str, Any] = {}
+            if hasattr(ft, "LaunchMode"):
+                launch_kwargs["mode"] = ft.LaunchMode.EXTERNAL_APPLICATION
+            await url_launcher.launch_url(authorization_url, **launch_kwargs)
 
-            # Poll the backend using a random one-time login ID. The actual
-            # Google authorization code and OAuth secret never enter the APK.
+            consecutive_network_errors = 0
             for _ in range(150):  # up to five minutes
                 await asyncio.sleep(2)
-                result = await asyncio.to_thread(client.poll_google_login, login_id)
+                try:
+                    result = await asyncio.to_thread(client.poll_google_login, login_id)
+                    consecutive_network_errors = 0
+                except BackendConnectionError:
+                    consecutive_network_errors += 1
+                    if consecutive_network_errors >= 10:
+                        raise
+                    continue
+
                 status = result.get("status")
 
                 if status == "authenticated":
@@ -261,8 +270,6 @@ def main(page: ft.Page):
 
         show_checking_access(email_to_check)
         try:
-            # validate_driver_access performs a fresh live Driver_Master lookup
-            # and rejects missing email/name/TRUE status or API failures.
             result = await asyncio.to_thread(client.validate_driver_access)
         except BackendError as exc:
             result = {"allowed": False, "reason": f"Driver access could not be verified: {exc}"}
@@ -299,7 +306,6 @@ def main(page: ft.Page):
         show_login()
 
     def show_splash():
-
         page.views.clear()
         page.views.append(
             ft.View(
@@ -366,7 +372,6 @@ def main(page: ft.Page):
             page.views.pop()
         page.update()
 
-    # Retain the callback alias used by older forms, if any.
     pop_to_home = pop_to_previous_view
 
     def show_self_service_form():
@@ -470,14 +475,11 @@ def main(page: ft.Page):
         show_incident_home()
         page.show_dialog(ft.SnackBar(ft.Text("Incident entry saved successfully.")))
 
-    # Always start at login: no hard-coded email or bypass of Driver_Master.
     show_login()
 
 
 if __name__ == "__main__":
     run_port = int(os.getenv("PORT", "8550"))
-    # Build/runtime selects the native target for the APK. Google sign-in
-    # is completed by the Render backend in the system browser.
     app_dir = Path(__file__).resolve().parent
     assets_dir = (app_dir / "assets").resolve()
     ft.run(main, port=run_port, assets_dir=str(assets_dir))
