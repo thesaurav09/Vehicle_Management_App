@@ -459,8 +459,8 @@ class LoginPollRequest(BaseModel):
 
 
 def _issue_app_token(secret: str, email: str, driver_name: str, google_sub: str,
-                     ttl_seconds: int = 28800) -> str:
-    """Create an app-specific, short-lived signed bearer token."""
+                     ttl_seconds: int = 2592000) -> str:
+    """Create an app-specific signed bearer token (default 30 days)."""
     now = int(time.time())
     payload = {
         "iss": "vehicle-management-api",
@@ -494,18 +494,34 @@ def _verify_app_token(secret: str, token: str) -> dict:
         ) from exc
 
 
-def _success_page() -> str:
-    return """<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>Sign-in complete</title></head><body style="font-family:Arial,sans-serif;padding:32px;text-align:center">
-    <h2>Google sign-in completed</h2><p>Your account has been checked.</p>
-    <p>Return to the Kamakhya Vehicle Management app. It will finish signing you in automatically.</p>
+def _success_page(app_redirect_url: str = "transportlog://auth/callback") -> str:
+    return f"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Sign-in complete</title>
+    <script>
+      window.onload = function() {{
+        window.location.href = "{app_redirect_url}";
+      }};
+    </script>
+    </head><body style="font-family:Arial,sans-serif;padding:32px;text-align:center">
+    <h2>Google sign-in completed</h2>
+    <p>Returning to Kamakhya Vehicle Management...</p>
+    <p style="margin-top:24px">
+      <a href="{app_redirect_url}" style="display:inline-block;padding:12px 24px;background:#F57C00;color:#fff;text-decoration:none;border-radius:8px;font-weight:bold">
+        Return to App
+      </a>
+    </p>
     </body></html>"""
 
 
-def _failure_page() -> str:
-    return """<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+def _failure_page(app_redirect_url: str = "transportlog://auth/callback") -> str:
+    return f"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Sign-in could not be completed</title></head><body style="font-family:Arial,sans-serif;padding:32px;text-align:center">
     <h2>Sign-in could not be completed</h2><p>Return to the Vehicle Management app and try again.</p>
+    <p style="margin-top:24px">
+      <a href="{app_redirect_url}" style="display:inline-block;padding:12px 24px;background:#F57C00;color:#fff;text-decoration:none;border-radius:8px;font-weight:bold">
+        Return to App
+      </a>
+    </p>
     </body></html>"""
 
 
@@ -723,8 +739,8 @@ def make_app(store=None, secret=None):
                     "Driver_Master must contain a name and Status=TRUE for this account."
                 )
 
-            ttl = int(_clean_env("FLEET_SESSION_TTL_SECONDS") or "28800")
-            ttl = min(max(ttl, 900), 86400)
+            ttl = int(_clean_env("FLEET_SESSION_TTL_SECONDS") or "2592000")  # 30 days
+            ttl = min(max(ttl, 900), 7776000)  # cap at 90 days
             app_token = _issue_app_token(
                 request.app.state.jwt_secret,
                 email=email,
@@ -816,6 +832,10 @@ def make_app(store=None, secret=None):
                 return sheets, email, name
 
         raise HTTPException(403, "Driver_Master must contain an active entry for this Google account.")
+
+    @app.get("/")
+    def root():
+        return {"service": "Fleet Data Log API", "status": "running"}
 
     @app.get("/health")
     def health():
